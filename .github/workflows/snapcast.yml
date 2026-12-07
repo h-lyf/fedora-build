@@ -36,6 +36,23 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # 安装版本检查所需工具
+      - name: Install bootstrap tools
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          dnf install -y \
+            git \
+            curl \
+            jq \
+            ca-certificates
+
+          echo "===== Tool versions ====="
+          git --version
+          curl --version
+          jq --version
+
       # 获取官方 Latest 版本，并与上次构建版本比较
       - name: Check upstream latest version
         id: check
@@ -92,6 +109,7 @@ jobs:
 
           else
             echo "GitHub API returned HTTP ${STATUS}"
+            cat existing.json
             exit 1
           fi
 
@@ -114,7 +132,6 @@ jobs:
           set -euo pipefail
 
           dnf install -y \
-            git \
             gcc-c++ \
             make \
             cmake \
@@ -196,15 +213,18 @@ jobs:
           cp "$BIN" dist/snapserver-fedora-x86_64
           chmod 755 dist/snapserver-fedora-x86_64
 
+          # 检查 ELF 架构
           file dist/snapserver-fedora-x86_64 \
             | tee dist/build-info.txt
 
           readelf -h dist/snapserver-fedora-x86_64 \
             | tee -a dist/build-info.txt
 
+          # 检查版本
           dist/snapserver-fedora-x86_64 --version \
             | tee -a dist/build-info.txt
 
+          # 检查动态库
           echo "Dynamic dependencies:"
           ldd dist/snapserver-fedora-x86_64 \
             | tee -a dist/build-info.txt
