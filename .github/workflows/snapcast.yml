@@ -1,9 +1,9 @@
 
-name: Build Snapserver Fedora x86_64
+name: Build Snapcast Fedora x86_64
 
 on:
   schedule:
-    # 每天 UTC 03:00 检查上游版本
+    # 每天 UTC 03:00 检查官方最新版本
     - cron: "0 3 * * *"
 
   workflow_dispatch:
@@ -19,7 +19,7 @@ permissions:
 
 jobs:
   build:
-    name: Build Snapserver
+    name: Build Snapcast Fedora x86_64
     runs-on: ubuntu-latest
 
     container:
@@ -31,14 +31,13 @@ jobs:
 
     steps:
       # ============================================================
-      # 1. Checkout 当前仓库
+      # 1. Checkout 自己的仓库
       # ============================================================
       - name: Checkout repository
         uses: actions/checkout@v4
 
       # ============================================================
       # 2. 安装基础工具
-      # 必须在检查上游版本之前安装 jq
       # ============================================================
       - name: Install bootstrap tools
         shell: bash
@@ -57,8 +56,6 @@ jobs:
 
       # ============================================================
       # 3. 检查 Snapcast 官方最新 Release
-      # 自己的固定 Release Tag: snapserver
-      # 使用 Release Body 中的 Upstream-Version 判断版本
       # ============================================================
       - name: Check upstream latest version
         id: check
@@ -83,7 +80,7 @@ jobs:
 
           echo "Upstream version: ${UPSTREAM_VERSION}"
 
-          # 查询自己的固定 Release
+          # 查询自己仓库固定 Release
           HTTP_CODE=$(curl -sSL \
             -o /tmp/own_release.json \
             -w "%{http_code}" \
@@ -131,7 +128,7 @@ jobs:
           echo "should_build=${SHOULD_BUILD}" >> "$GITHUB_OUTPUT"
 
       # ============================================================
-      # 4. 拉取指定版本的 Snapcast 源码
+      # 4. Checkout 官方 Snapcast 源码
       # ============================================================
       - name: Checkout upstream source
         if: steps.check.outputs.should_build == 'true'
@@ -144,20 +141,25 @@ jobs:
           fetch-depth: 0
 
       # ============================================================
-      # 5. 安装 Fedora 编译依赖
+      # 5. 安装官方 Fedora 编译依赖
       # ============================================================
-      - name: Install build dependencies
+      - name: Install Fedora build dependencies
         if: steps.check.outputs.should_build == 'true'
         shell: bash
         run: |
           set -euo pipefail
 
+          # 官方 Fedora Linux Native 依赖
           dnf install -y \
+            @development-tools \
             gcc-c++ \
-            make \
+            libstdc++-static \
+            libatomic \
             cmake \
-            ninja-build \
-            pkgconf-pkg-config \
+            ccache \
+            ninja-build
+
+          dnf install -y \
             alsa-lib-devel \
             avahi-devel \
             boost-devel \
@@ -166,13 +168,9 @@ jobs:
             libvorbis-devel \
             openssl-devel \
             opus-devel \
-            soxr-devel \
-            pipewire-devel \
-            tar \
-            gzip \
-            file \
-            binutils \
-            coreutils
+            pipewire-jack-audio-connection-kit-devel \
+            pulseaudio-libs-devel \
+            soxr-devel
 
           echo "===== Compiler ====="
           g++ --version
@@ -180,96 +178,107 @@ jobs:
           echo "===== CMake ====="
           cmake --version
 
-          echo "===== Ninja ====="
-          ninja --version
+          echo "===== Ccache ====="
+          ccache --version
 
       # ============================================================
-      # 6. CMake 配置
+      # 6. 官方 CMake 配置方式
       # ============================================================
-      - name: Configure Snapserver
+      - name: Configure Snapcast
         if: steps.check.outputs.should_build == 'true'
         shell: bash
         working-directory: source
         run: |
           set -euo pipefail
 
-          cmake -S . -B build -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_INSTALL_PREFIX=/usr \
-            -DBUILD_SERVER=ON \
-            -DBUILD_CLIENT=OFF \
-            -DBUILD_TESTS=OFF \
-            -DBUILD_WITH_SSL=ON \
-            -DBUILD_WITH_ALSA=ON \
-            -DBUILD_WITH_PIPEWIRE=ON \
-            -DBUILD_WITH_AVAHI=ON \
-            -DBUILD_WITH_OPUS=ON \
-            -DBUILD_WITH_FLAC=ON \
-            -DBUILD_WITH_VORBIS=ON \
-            -DBUILD_WITH_EXPAT=ON
+          # 官方 Linux Native 构建步骤
+          mkdir build
+          cd build
+
+          # 不关闭 Snapclient，也不关闭 Snapserver
+          # 保留官方默认构建配置
+          cmake .. \
+            -DBUILD_WITH_PIPEWIRE=ON
 
       # ============================================================
-      # 7. 编译 Snapserver
+      # 7. 官方编译方式
       # ============================================================
-      - name: Build Snapserver
+      - name: Build Snapcast
         if: steps.check.outputs.should_build == 'true'
         shell: bash
         working-directory: source
         run: |
           set -euo pipefail
 
-          cmake --build build \
-            --parallel "$(nproc)"
+          cd build
+
+          # 官方文档指定的编译命令
+          cmake --build .
 
           echo "Build completed."
 
       # ============================================================
-      # 8. 验证 Snapserver
-      # 注意：实际二进制位于 source/bin/snapserver
+      # 8. 验证两个二进制
       # ============================================================
-      - name: Verify Snapserver
+      - name: Verify Snapcast binaries
         if: steps.check.outputs.should_build == 'true'
         shell: bash
         run: |
           set -euo pipefail
 
-          BIN="source/bin/snapserver"
+          SERVER="source/bin/snapserver"
+          CLIENT="source/bin/snapclient"
 
-          if [ ! -x "$BIN" ]; then
-            echo "Snapserver binary not found!"
-            echo "Searching source directory..."
-            find source -type f -name snapserver -ls
-            exit 1
-          fi
+          for BIN in "$SERVER" "$CLIENT"; do
+            if [ ! -x "$BIN" ]; then
+              echo "Binary not found: $BIN"
+              echo "Searching source directory..."
+              find source -type f \( \
+                -name snapserver -o \
+                -name snapclient \
+              \) -ls
+              exit 1
+            fi
+          done
 
           mkdir -p dist
 
-          cp "$BIN" dist/snapserver-fedora-x86_64
-          chmod 755 dist/snapserver-fedora-x86_64
+          cp "$SERVER" dist/snapserver
+          cp "$CLIENT" dist/snapclient
 
-          echo "===== ELF Information ====="
-          file dist/snapserver-fedora-x86_64 | tee dist/build-info.txt
+          chmod 755 dist/snapserver dist/snapclient
 
-          echo "===== ELF Header ====="
-          readelf -h dist/snapserver-fedora-x86_64 | tee -a dist/build-info.txt
+          {
+            echo "===== Snapserver ====="
+            file dist/snapserver
+            readelf -h dist/snapserver
+            dist/snapserver --version
+            ldd dist/snapserver
 
-          echo "===== Snapserver Version ====="
-          dist/snapserver-fedora-x86_64 --version | tee -a dist/build-info.txt
+            echo
+            echo "===== Snapclient ====="
+            file dist/snapclient
+            readelf -h dist/snapclient
+            dist/snapclient --version
+            ldd dist/snapclient
+          } | tee dist/build-info.txt
 
-          echo "===== Dynamic Dependencies ====="
-          ldd dist/snapserver-fedora-x86_64 | tee -a dist/build-info.txt
-
-          if ldd dist/snapserver-fedora-x86_64 | grep -q "not found"; then
-            echo "Missing shared libraries detected."
+          if ldd dist/snapserver | grep -q "not found"; then
+            echo "Snapserver has missing shared libraries."
             exit 1
           fi
 
-          echo "Snapserver verification passed."
+          if ldd dist/snapclient | grep -q "not found"; then
+            echo "Snapclient has missing shared libraries."
+            exit 1
+          fi
+
+          echo "Both binaries passed verification."
 
       # ============================================================
       # 9. 打包
       # ============================================================
-      - name: Package Snapserver
+      - name: Package Snapcast
         if: steps.check.outputs.should_build == 'true'
         shell: bash
         env:
@@ -278,23 +287,27 @@ jobs:
           set -euo pipefail
 
           VERSION="${UPSTREAM_VERSION}"
+
           mkdir -p release
 
-          # 复制独立二进制
-          cp dist/snapserver-fedora-x86_64 release/
+          # 独立二进制
+          cp dist/snapserver release/
+          cp dist/snapclient release/
 
-          # 打包压缩文件
+          # 同时包含两个程序的压缩包
           tar -czf \
-            "release/snapserver-fedora-x86_64-${VERSION}.tar.gz" \
+            "release/snapcast-fedora-x86_64-${VERSION}.tar.gz" \
             -C dist \
-            snapserver-fedora-x86_64
+            snapserver \
+            snapclient
 
           # SHA256 校验
           cd release
 
           sha256sum \
-            snapserver-fedora-x86_64 \
-            "snapserver-fedora-x86_64-${VERSION}.tar.gz" \
+            snapserver \
+            snapclient \
+            "snapcast-fedora-x86_64-${VERSION}.tar.gz" \
             > SHA256SUMS
 
           cd ..
@@ -302,15 +315,13 @@ jobs:
           # 构建信息
           {
             echo "Project: Snapcast"
-            echo "Component: Snapserver"
             echo "Upstream-Repository: https://github.com/snapcast/snapcast"
             echo "Upstream-Version: ${VERSION}"
             echo "Platform: Fedora 45"
             echo "Architecture: x86_64"
-            echo "Build-Type: Release"
-            echo "Audio-Backend: PipeWire, ALSA"
-            echo "Codec: Opus, FLAC, Vorbis"
-            echo "SSL: Enabled"
+            echo "Build-Method: Official Linux Native"
+            echo "Build-Components: Snapserver, Snapclient"
+            echo "PipeWire: Enabled"
             echo "Build-Date-UTC: $(date -u '+%Y-%m-%d %H:%M:%S')"
             echo ""
             cat dist/build-info.txt
@@ -321,36 +332,34 @@ jobs:
 
       # ============================================================
       # 10. 发布到自己的固定 Release
-      # Tag: snapserver
       # ============================================================
       - name: Publish GitHub Release
         if: steps.check.outputs.should_build == 'true'
         uses: softprops/action-gh-release@v3
         with:
           tag_name: snapserver
-          name: Snapserver ${{ steps.check.outputs.upstream_version }}
+          name: Snapcast ${{ steps.check.outputs.upstream_version }}
           body: |
-            Automated Fedora x86_64 Snapserver build.
+            Automated Snapcast Fedora x86_64 build.
 
             Upstream-Repository: https://github.com/snapcast/snapcast
             Upstream-Version: ${{ steps.check.outputs.upstream_version }}
 
+            Build-Method: Official Linux Native
             Platform: Fedora 45
             Architecture: x86_64
 
-            Included:
-            - Snapserver binary
-            - PipeWire support
-            - ALSA support
-            - Opus support
-            - FLAC support
-            - Vorbis support
-            - SSL support
+            Components:
+            - Snapserver
+            - Snapclient
 
-            Build is automatically checked and updated by GitHub Actions.
+            PipeWire: Enabled
+
+            Automatically checked and updated by GitHub Actions.
           files: |
-            release/snapserver-fedora-x86_64
-            release/snapserver-fedora-x86_64-${{ steps.check.outputs.upstream_version }}.tar.gz
+            release/snapserver
+            release/snapclient
+            release/snapcast-fedora-x86_64-${{ steps.check.outputs.upstream_version }}.tar.gz
             release/SHA256SUMS
             release/build-info.txt
           overwrite_files: true
@@ -361,11 +370,11 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       # ============================================================
-      # 11. 无需构建时输出状态
+      # 11. 跳过构建
       # ============================================================
       - name: Skip build
         if: steps.check.outputs.should_build != 'true'
         shell: bash
         run: |
-          echo "Snapserver is already up to date."
+          echo "Snapcast is already up to date."
           echo "No build or Release update is required."
