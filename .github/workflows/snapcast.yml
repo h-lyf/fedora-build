@@ -1,0 +1,312 @@
+
+name: Build Snapserver for Fedora
+
+on:
+  # 每天 UTC 03:00 检查官方更新
+  schedule:
+    - cron: "0 3 * * *"
+
+  # 手动触发构建
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "强制重新构建当前版本"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+# 避免同一软件的多个构建任务同时运行
+concurrency:
+  group: build-snapserver
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Snapserver Fedora x86_64
+    runs-on: ubuntu-latest
+    container:
+      image: fedora:45
+    timeout-minutes: 60
+
+    steps:
+      # 获取当前仓库
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # 获取官方 Latest 版本，并与上次构建版本比较
+      - name: Check upstream latest version
+        id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE_BUILD: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+
+          API="https://api.github.com/repos/snapcast/snapcast/releases/latest"
+
+          echo "Checking official Snapcast Latest Release..."
+
+          RELEASE=$(curl -fsSL \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "$API")
+
+          VERSION=$(jq -er \
+            '.tag_name | select(type == "string" and length > 0)' \
+            <<< "$RELEASE")
+
+          echo "Official Latest Version: ${VERSION}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+          # 查询自己的固定 Release Tag
+          STATUS=$(curl -sS -o existing.json -w "%{http_code}" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/snapserver")
+
+          if [ "$STATUS" = "200" ]; then
+
+            # 从 Release 说明中读取上次构建的版本
+            OLD_VERSION=$(jq -r '.body // ""' existing.json |
+              sed -n 's/^Upstream-Version: //p' |
+              head -n 1)
+
+            echo "Previously built version: ${OLD_VERSION:-unknown}"
+
+            if [ "$OLD_VERSION" = "$VERSION" ] && [ "$FORCE_BUILD" != "true" ]; then
+              echo "Already up to date. Skipping build."
+              echo "should_build=false" >> "$GITHUB_OUTPUT"
+            else
+              echo "New version or forced rebuild: ${VERSION}"
+              echo "should_build=true" >> "$GITHUB_OUTPUT"
+            fi
+
+          elif [ "$STATUS" = "404" ]; then
+            echo "Release does not exist. Starting first build."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+
+          else
+            echo "GitHub API returned HTTP ${STATUS}"
+            exit 1
+          fi
+
+      # 下载官方对应版本的源码
+      - name: Checkout upstream source
+        if: steps.check.outputs.should_build == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: snapcast/snapcast
+          ref: ${{ steps.check.outputs.version }}
+          path: source
+          fetch-depth: 1
+          submodules: recursive
+
+      # 安装 Fedora 编译依赖
+      - name: Install build dependencies
+        if: steps.check.outputs.should_build == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          dnf install -y \
+            git \
+            gcc-c++ \
+            make \
+            cmake \
+            ninja-build \
+            pkgconf-pkg-config \
+            alsa-lib-devel \
+            avahi-devel \
+            boost-devel \
+            expat-devel \
+            flac-devel \
+            libvorbis-devel \
+            openssl-devel \
+            opus-devel \
+            soxr-devel \
+            pipewire-devel \
+            tar \
+            gzip \
+            file \
+            binutils \
+            coreutils
+
+      # 编译 Snapserver
+      - name: Build Snapserver
+        if: steps.check.outputs.should_build == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          VERSION="${{ steps.check.outputs.version }}"
+
+          echo "Building Snapcast ${VERSION} for Fedora x86_64..."
+
+          cd source
+
+          # 确认 PipeWire 开发库
+          pkg-config --modversion libpipewire-0.3
+
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/usr \
+            -DBUILD_SERVER=ON \
+            -DBUILD_CLIENT=OFF \
+            -DBUILD_TESTS=OFF \
+            -DBUILD_WITH_SSL=ON \
+            -DBUILD_WITH_ALSA=ON \
+            -DBUILD_WITH_PIPEWIRE=ON \
+            -DBUILD_WITH_AVAHI=ON \
+            -DBUILD_WITH_OPUS=ON \
+            -DBUILD_WITH_FLAC=ON \
+            -DBUILD_WITH_VORBIS=ON \
+            -DBUILD_WITH_EXPAT=ON \
+            -DBUILD_WITH_SOXR=ON
+
+          cmake --build build \
+            --parallel "$(nproc)"
+
+          echo "Build completed."
+
+      # 验证二进制文件
+      - name: Verify Snapserver
+        if: steps.check.outputs.should_build == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          BIN=$(find source/build \
+            -type f \
+            -name snapserver \
+            -executable \
+            -print -quit)
+
+          if [ -z "$BIN" ]; then
+            echo "snapserver binary not found."
+            exit 1
+          fi
+
+          mkdir -p dist
+
+          cp "$BIN" dist/snapserver-fedora-x86_64
+          chmod 755 dist/snapserver-fedora-x86_64
+
+          file dist/snapserver-fedora-x86_64 \
+            | tee dist/build-info.txt
+
+          readelf -h dist/snapserver-fedora-x86_64 \
+            | tee -a dist/build-info.txt
+
+          dist/snapserver-fedora-x86_64 --version \
+            | tee -a dist/build-info.txt
+
+          echo "Dynamic dependencies:"
+          ldd dist/snapserver-fedora-x86_64 \
+            | tee -a dist/build-info.txt
+
+          if ldd dist/snapserver-fedora-x86_64 | grep -q "not found"; then
+            echo "Missing shared libraries detected."
+            exit 1
+          fi
+
+          echo "Snapserver verification passed."
+
+      # 打包并生成 SHA256 校验文件
+      - name: Package Snapserver
+        if: steps.check.outputs.should_build == 'true'
+        id: checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          VERSION="${{ steps.check.outputs.version }}"
+
+          cd dist
+
+          tar -czf snapserver-fedora-x86_64.tar.gz \
+            snapserver-fedora-x86_64 \
+            build-info.txt
+
+          sha256sum \
+            snapserver-fedora-x86_64 \
+            snapserver-fedora-x86_64.tar.gz \
+            > SHA256SUMS
+
+          echo "Build version: ${VERSION}"
+          echo
+          echo "SHA256:"
+          cat SHA256SUMS
+
+          {
+            echo 'content<<EOF'
+            cat SHA256SUMS
+            echo 'EOF'
+          } >> "$GITHUB_OUTPUT"
+
+      # 创建或更新自己的固定 Release
+      - name: Publish Snapserver Release
+        if: steps.check.outputs.should_build == 'true'
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: snapserver
+          name: Snapserver Fedora x86_64
+
+          body: |
+            ## Snapserver for Fedora x86_64
+
+            Upstream-Version: ${{ steps.check.outputs.version }}
+
+            ### Build Information
+
+            | Item | Value |
+            |---|---|
+            | Project | Snapcast |
+            | Upstream | snapcast/snapcast |
+            | Version | ${{ steps.check.outputs.version }} |
+            | Platform | Fedora Linux |
+            | Architecture | x86_64 |
+            | Build Environment | Fedora 45 |
+            | Component | Snapserver only |
+            | PipeWire | Enabled |
+            | Avahi | Enabled |
+            | Opus | Enabled |
+            | FLAC | Enabled |
+            | SSL | Enabled |
+
+            ### Installation
+
+            ```bash
+            tar -xzf snapserver-fedora-x86_64.tar.gz
+            chmod +x snapserver-fedora-x86_64
+            ./snapserver-fedora-x86_64 --version
+            ```
+
+            ### Official Source
+
+            https://github.com/snapcast/snapcast
+
+            ### Official Releases
+
+            https://github.com/snapcast/snapcast/releases/latest
+
+            ### SHA256
+
+            ```text
+            ${{ steps.checksum.outputs.content }}
+            ```
+
+          files: |
+            dist/snapserver-fedora-x86_64
+            dist/snapserver-fedora-x86_64.tar.gz
+            dist/SHA256SUMS
+            dist/build-info.txt
+
+          overwrite_files: true
+          make_latest: false
+          prerelease: true
+          fail_on_unmatched_files: true
