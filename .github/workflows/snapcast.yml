@@ -52,7 +52,8 @@ jobs:
             git \
             curl \
             jq \
-            ca-certificates
+            ca-certificates \
+            file
 
       # ============================================================
       # 3. 检查 Snapcast 官方最新 Release
@@ -150,7 +151,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          echo "===== Install official build tools ====="
+          echo "===== Install build tools ====="
 
           dnf install -y \
             @development-tools \
@@ -178,8 +179,7 @@ jobs:
 
           echo "===== Install PipeWire development package ====="
 
-          # Snapcast CMake 会查找 libpipewire-0.3
-          # 该 pkg-config 文件由 pipewire-devel 提供
+          # Snapcast CMake 查找 libpipewire-0.3
           dnf install -y pipewire-devel
 
           echo "===== Compiler ====="
@@ -191,6 +191,9 @@ jobs:
           echo "===== Ccache ====="
           ccache --version
 
+          echo "===== File utility ====="
+          file --version
+
           echo "===== PipeWire version ====="
           pkg-config --modversion libpipewire-0.3
 
@@ -200,7 +203,7 @@ jobs:
           echo "===== Verify PipeWire version ====="
           pkg-config --atleast-version=0.3.19 libpipewire-0.3
 
-          echo "PipeWire development environment verified."
+          echo "All build dependencies verified."
 
       # ============================================================
       # 6. 官方 Linux Native CMake 配置
@@ -255,6 +258,7 @@ jobs:
               echo "找不到可执行文件: $BIN"
 
               echo "===== Search build output ====="
+
               find source -type f \
                 \( -name snapserver -o -name snapclient \) \
                 -ls
@@ -310,6 +314,7 @@ jobs:
             echo "Date: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
             echo "OS: Fedora 45"
             echo "Architecture: $(uname -m)"
+            echo
             echo "Compiler:"
             g++ --version | head -n 1
             echo
@@ -401,6 +406,7 @@ jobs:
         with:
           tag_name: snapserver
           name: Snapcast ${{ steps.check.outputs.upstream_version }}
+
           body: |
             Automated Snapcast Fedora x86_64 build.
 
